@@ -3,17 +3,22 @@ const React=a.React,ReactNative=a.ReactNative,FluxDispatcher=a.FluxDispatcher;
 const findByProps=R.findByProps,findByName=R.findByName;
 const patcher=n.patcher,logger=n.logger,storage=i.storage,vendetta=n;
 const Forms=y.Forms,useProxy=p.useProxy;
-// Quests Helper v3 - port of a Discord console Quests script, with a UI and retries.
+// Quests Helper v4 - port of a Discord console Quests script, with a UI and retries.
+// v4 adds the approach of "Discord Web Auto Quest Extension" (github.com/nvckai/Discord-Web-Auto-Quest-Extension, by 6Together9):
+// every non-video task (incl. PC ones) is driven by direct heartbeats with stream_key "call:<channel>:1",
+// trusting the server-reported progress, and the client is presented as desktop (User-Agent header).
 // Ported tasks: WATCH_VIDEO, WATCH_VIDEO_ON_MOBILE, PLAY_ACTIVITY (API calls only).
-// EXPERIMENTAL: PLAY_ON_DESKTOP, STREAM_ON_DESKTOP, via the same store spoof as the desktop script.
-// Mobile Discord may never emit the heartbeats those tasks need; a no-progress timeout reports that.
+// EXPERIMENTAL: PLAY_ON_DESKTOP, STREAM_ON_DESKTOP: method A = direct heartbeats (extension),
+// method B (fallback) = store spoof from the desktop script. A no-progress check decides when to fall back.
 // UNVERIFIED: module lookups via findByProps, and vendetta.ui.toasts.showToast.
 if (storage.autoRun === undefined) storage.autoRun = false;
 if (storage.parallel === undefined) storage.parallel = false;
 if (storage.pcQuests === undefined) storage.pcQuests = true;
+if (storage.desktopUA === undefined) storage.desktopUA = true;
 if (!Array.isArray(storage.log)) storage.log = [];
 storage.status = "Listo.";
 
+const ELECTRON_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Discord/1.0.0 Chrome/120.0.0.0 Electron/28.0.0 Safari/537.36";
 const SUPPORTED = ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ACTIVITY"];
 const DESKTOP = ["PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP"];
 const TASK_LABEL = {
@@ -100,7 +105,7 @@ function refreshList() {
       const prev = items.find(function (x) { return x.id === q.id; });
       if (prev && active[q.id]) { next.push(prev); return; }
       const needed = cfg.tasks[task].target;
-      const done = (us && us.progress && us.progress[task] && us.progress[task].value) || 0;
+      const done = (us && us.progress && us.progress[task] && us.progress[task].value) || (us && us.streamProgressSeconds) || 0;
       let state = "pending";
       if (DESKTOP.indexOf(task) >= 0 && !storage.pcQuests) state = "pc";
       else if (!us || !us.enrolledAt) state = "notenrolled";
@@ -117,7 +122,7 @@ async function doVideo(m, item, g) {
   const speed = 7, needed = item.needed;
   let done = item.done, completed = false;
   while (!stopped(g)) {
-    await wait(Math.min(speed, needed - done) * 1000, g);
+    await wait(Math.min(speed, needed - done) * 1000 + Math.random() * 500, g);
     if (stopped(g)) break;
     const ts = done + speed;
     const res = await post(m, { url: "/quests/" + item.id + "/video-progress",
@@ -142,24 +147,29 @@ function findChannelId(m) {
   return null;
 }
 
-async function doActivity(m, item, g) {
+// Direct heartbeats (method used by the extension for every non-video task).
+async function doHeartbeat(m, item, g) {
+  const task = item.task;
   const chId = findChannelId(m);
-  if (!chId) throw new Error("No encontre ningun canal para el heartbeat");
-  const streamKey = "call:" + chId + ":1";
+  const streamKey = chId ? "call:" + chId + ":1" : "call:" + item.id + ":1";
+  const extra = (item.desktop && storage.desktopUA) ? { headers: { "User-Agent": ELECTRON_UA } } : {};
+  const req = function (terminal) {
+    return Object.assign({ url: "/quests/" + item.id + "/heartbeat", body: { stream_key: streamKey, terminal: terminal } }, extra);
+  };
+  let last = item.done, stale = 0;
   while (!stopped(g)) {
-    const res = await post(m, { url: "/quests/" + item.id + "/heartbeat",
-      body: { stream_key: streamKey, terminal: false } }, g);
-    const progress = res.body.progress.PLAY_ACTIVITY.value;
-    item.done = Math.min(progress, item.needed); tick();
-    if (progress >= item.needed) {
-      await post(m, { url: "/quests/" + item.id + "/heartbeat", body: { stream_key: streamKey, terminal: true } }, g);
-      return;
+    const res = await post(m, req(false), g);
+    const p = (res && res.body && res.body.progress && res.body.progress[task] && res.body.progress[task].value) || 0;
+    item.done = Math.min(p, item.needed); tick();
+    if (p >= item.needed) { await post(m, req(true), g); return; }
+    if (item.desktop) {
+      stale = p > last ? 0 : stale + 1; last = Math.max(last, p);
+      if (stale >= 3) throw new Error("el servidor no aumenta el progreso");
     }
-    await wait(20000, g);
+    await wait(20000 + Math.random() * 2000, g);
   }
-  try { await m.api.post({ url: "/quests/" + item.id + "/heartbeat", body: { stream_key: streamKey, terminal: true } }); } catch (e) {}
+  try { await m.api.post(req(true)); } catch (e) {}
 }
-
 
 // ---- Experimental: PC tasks (spoof like the desktop script) ----
 let desktopBusy = false;
@@ -234,6 +244,16 @@ async function doStreamDesktop(m, item, g) {
   finally { ASS.getStreamerActiveStreamMetadata = real; }
 }
 
+async function doDesktop(m, item, g) {
+  try { await doHeartbeat(m, item, g); return; }
+  catch (e) {
+    if (stopped(g)) return;
+    addLog("Heartbeat directo fallo (" + (e && e.message ? e.message : e) + "). Probando simulacion de " +
+      (item.task === "PLAY_ON_DESKTOP" ? "juego" : "transmision") + ".");
+  }
+  if (item.task === "PLAY_ON_DESKTOP") await doPlayDesktop(m, item, g); else await doStreamDesktop(m, item, g);
+}
+
 async function runQuest(m, item) {
   if (active[item.id] || item.state === "pc" || item.state === "notenrolled") return;
   if (item.desktop) { if (desktopBusy) return; desktopBusy = true; }
@@ -241,9 +261,8 @@ async function runQuest(m, item) {
   active[item.id] = true; item.state = "running"; item.err = null; tick();
   addLog("Iniciando: " + item.name);
   try {
-    if (item.task === "PLAY_ACTIVITY") await doActivity(m, item, g);
-    else if (item.task === "PLAY_ON_DESKTOP") await doPlayDesktop(m, item, g);
-    else if (item.task === "STREAM_ON_DESKTOP") await doStreamDesktop(m, item, g);
+    if (item.task === "PLAY_ACTIVITY") await doHeartbeat(m, item, g);
+    else if (item.desktop) await doDesktop(m, item, g);
     else await doVideo(m, item, g);
     if (stopped(g)) { item.state = "stopped"; addLog("Detenida: " + item.name); }
     else { item.state = "done"; item.done = item.needed; addLog("Completada: " + item.name); toast("Mision completada: " + item.name); }
@@ -299,7 +318,7 @@ function Settings() {
   const logLines = storage.log.slice(-12).reverse().join("\n") || "(vacio)";
   return h(ReactNative.ScrollView, { style: { paddingBottom: 24 } },
     h(FormSection, { title: "Acciones" },
-      h(FormRow, { label: "Completar todas", subLabel: "Video, actividad y PC (experimental)", onPress: runAll }),
+      h(FormRow, { label: "Completar todas", subLabel: "Video, actividad y PC", onPress: runAll }),
       h(FormRow, { label: "Detener", onPress: stopAll }),
       h(FormRow, { label: "Actualizar lista", onPress: function () { try { refreshList(); say("Lista actualizada."); } catch (e) { say("Error: " + e.message); } } }),
       h(FormText, pad, storage.status)),
@@ -309,11 +328,14 @@ function Settings() {
         onValueChange: function (v) { storage.autoRun = v; } }),
       h(FormSwitchRow, { label: "Incluir misiones de PC (experimental)", value: !!storage.pcQuests,
         onValueChange: function (v) { storage.pcQuests = v; try { refreshList(); } catch (e) {} } }),
+      h(FormSwitchRow, { label: "Presentarse como cliente de escritorio (PC)", value: !!storage.desktopUA,
+        onValueChange: function (v) { storage.desktopUA = v; } }),
       h(FormSwitchRow, { label: "Varias a la vez (paralelo)", value: !!storage.parallel,
         onValueChange: function (v) { storage.parallel = v; } })),
     h(FormSection, { title: "Registro" },
       h(FormText, pad, logLines),
-      h(FormRow, { label: "Limpiar registro", onPress: function () { storage.log = []; } })));
+      h(FormRow, { label: "Limpiar registro", onPress: function () { storage.log = []; } })),
+    h(FormText, pad, "Basado en Discord-Web-Auto-Quest-Extension (nvckai / 6Together9)."));
 }
 
 function onLoad() {
