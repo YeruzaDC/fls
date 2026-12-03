@@ -3,12 +3,14 @@ const React=a.React,ReactNative=a.ReactNative,FluxDispatcher=a.FluxDispatcher;
 const findByProps=R.findByProps,findByName=R.findByName;
 const patcher=n.patcher,logger=n.logger,storage=i.storage,vendetta=n;
 const Forms=y.Forms,useProxy=p.useProxy;
-// Quests Helper v2 - port of a Discord console Quests script, with a UI and retries.
+// Quests Helper v3 - port of a Discord console Quests script, with a UI and retries.
 // Ported tasks: WATCH_VIDEO, WATCH_VIDEO_ON_MOBILE, PLAY_ACTIVITY (API calls only).
-// Shown but not runnable: PLAY_ON_DESKTOP, STREAM_ON_DESKTOP (need the desktop app).
+// EXPERIMENTAL: PLAY_ON_DESKTOP, STREAM_ON_DESKTOP, via the same store spoof as the desktop script.
+// Mobile Discord may never emit the heartbeats those tasks need; a no-progress timeout reports that.
 // UNVERIFIED: module lookups via findByProps, and vendetta.ui.toasts.showToast.
 if (storage.autoRun === undefined) storage.autoRun = false;
 if (storage.parallel === undefined) storage.parallel = false;
+if (storage.pcQuests === undefined) storage.pcQuests = true;
 if (!Array.isArray(storage.log)) storage.log = [];
 storage.status = "Listo.";
 
@@ -20,7 +22,7 @@ const TASK_LABEL = {
 };
 const STATE_LABEL = {
   pending: "Pendiente", running: "En curso", done: "Lista", error: "Error",
-  stopped: "Detenida", pc: "Solo PC", notenrolled: "Sin aceptar"
+  stopped: "Detenida", pc: "PC apagado", notenrolled: "Sin aceptar"
 };
 
 let gen = 0;            // incrementing it stops every running job
@@ -58,10 +60,13 @@ function getModules() {
   const QuestsStore = findByProps("getQuest");
   const ChannelStore = findByProps("getSortedPrivateChannels");
   const GuildChannelStore = findByProps("getSFWDefaultChannel");
+  const RunningGameStore = findByProps("getRunningGames");
+  const ApplicationStreamingStore = findByProps("getStreamerActiveStreamMetadata");
   const api = findByProps("getAPIBaseURL", "get", "post") || findByProps("get", "post", "patch");
   if (!QuestsStore || !QuestsStore.quests) throw new Error("No encontre QuestsStore");
   if (!api) throw new Error("No encontre el cliente de API");
-  return { QuestsStore: QuestsStore, ChannelStore: ChannelStore, GuildChannelStore: GuildChannelStore, api: api };
+  return { QuestsStore: QuestsStore, ChannelStore: ChannelStore, GuildChannelStore: GuildChannelStore, RunningGameStore: RunningGameStore,
+    ApplicationStreamingStore: ApplicationStreamingStore, api: api };
 }
 
 // POST with retries: waits on 429, retries network/5xx errors, gives up on other 4xx.
@@ -97,11 +102,11 @@ function refreshList() {
       const needed = cfg.tasks[task].target;
       const done = (us && us.progress && us.progress[task] && us.progress[task].value) || 0;
       let state = "pending";
-      if (DESKTOP.indexOf(task) >= 0) state = "pc";
+      if (DESKTOP.indexOf(task) >= 0 && !storage.pcQuests) state = "pc";
       else if (!us || !us.enrolledAt) state = "notenrolled";
       else if (prev && (prev.state === "error" || prev.state === "stopped")) state = prev.state;
       next.push({ id: q.id, name: q.config.messages.questName, task: task, needed: needed,
-        done: Math.min(done, needed), state: state, quest: q, taskData: cfg.tasks[task] });
+        done: Math.min(done, needed), state: state, desktop: DESKTOP.indexOf(task) >= 0, quest: q, taskData: cfg.tasks[task] });
     } catch (e) {}
   });
   items = next; listed = true; tick();
@@ -155,19 +160,97 @@ async function doActivity(m, item, g) {
   try { await m.api.post({ url: "/quests/" + item.id + "/heartbeat", body: { stream_key: streamKey, terminal: true } }); } catch (e) {}
 }
 
+
+// ---- Experimental: PC tasks (spoof like the desktop script) ----
+let desktopBusy = false;
+
+function appIdOf(item) {
+  const c = item.quest.config;
+  return (c.application && c.application.id) ||
+    (item.taskData.applications && item.taskData.applications[0] && item.taskData.applications[0].id);
+}
+
+// Waits until the heartbeat listener reaches the target, a stop, or NO_PROGRESS_MS without any heartbeat.
+function watchHeartbeats(item, g, taskName, noProgressMs) {
+  return new Promise(function (resolve, reject) {
+    let lastBeat = Date.now(), finished = false;
+    const fn = function (data) {
+      try {
+        const us = data && data.userStatus;
+        if (!us || (us.questId && us.questId !== item.id)) return;
+        lastBeat = Date.now();
+        const p = item.quest.config.configVersion === 1 ? us.streamProgressSeconds
+          : Math.floor(us.progress[taskName].value);
+        item.done = Math.min(p, item.needed); tick();
+        if (p >= item.needed) done_(null);
+      } catch (e) {}
+    };
+    const iv = setInterval(function () {
+      if (stopped(g)) return done_(null);
+      if (Date.now() - lastBeat > noProgressMs)
+        done_(new Error("Sin progreso: Discord movil no envia heartbeats de PC (probablemente solo funciona en escritorio)"));
+    }, 1000);
+    function done_(err) {
+      if (finished) return; finished = true;
+      clearInterval(iv); FluxDispatcher.unsubscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", fn);
+      err ? reject(err) : resolve();
+    }
+    FluxDispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", fn);
+  });
+}
+
+async function doPlayDesktop(m, item, g) {
+  const RGS = m.RunningGameStore;
+  if (!RGS || !RGS.getRunningGames) throw new Error("No encontre RunningGameStore");
+  const applicationId = appIdOf(item), pid = Math.floor(Math.random() * 30000) + 1000;
+  const res = await m.api.get({ url: "/applications/public?application_ids=" + applicationId });
+  const app = res.body[0];
+  const win = app.executables && app.executables.find(function (x) { return x.os === "win32"; });
+  const exeName = (win && win.name && win.name.replace(">", "")) || app.name.replace(/[\/\\:*?"<>|]/g, "");
+  const fake = { cmdLine: "C:\\Program Files\\" + app.name + "\\" + exeName, exeName: exeName,
+    exePath: "c:/program files/" + app.name.toLowerCase() + "/" + exeName, hidden: false, isLauncher: false,
+    id: applicationId, name: app.name, pid: pid, pidPath: [pid], processName: app.name, start: Date.now() };
+  const realGames = RGS.getRunningGames(), realGet = RGS.getRunningGames, realPid = RGS.getGameForPID;
+  const fakes = [fake];
+  RGS.getRunningGames = function () { return fakes; };
+  RGS.getGameForPID = function (p) { return fakes.find(function (x) { return x.pid === p; }); };
+  FluxDispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: realGames, added: [fake], games: fakes });
+  addLog("Simulando juego: " + app.name);
+  try { await watchHeartbeats(item, g, "PLAY_ON_DESKTOP", 120000); }
+  finally {
+    RGS.getRunningGames = realGet; RGS.getGameForPID = realPid;
+    FluxDispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [fake], added: [], games: [] });
+  }
+}
+
+async function doStreamDesktop(m, item, g) {
+  const ASS = m.ApplicationStreamingStore;
+  if (!ASS || !ASS.getStreamerActiveStreamMetadata) throw new Error("No encontre ApplicationStreamingStore");
+  const applicationId = appIdOf(item), pid = Math.floor(Math.random() * 30000) + 1000;
+  const real = ASS.getStreamerActiveStreamMetadata;
+  ASS.getStreamerActiveStreamMetadata = function () { return { id: applicationId, pid: pid, sourceName: null }; };
+  addLog("Transmision simulada. Transmite cualquier ventana en un canal de voz con al menos 1 persona mas.");
+  try { await watchHeartbeats(item, g, "STREAM_ON_DESKTOP", 150000); }
+  finally { ASS.getStreamerActiveStreamMetadata = real; }
+}
+
 async function runQuest(m, item) {
   if (active[item.id] || item.state === "pc" || item.state === "notenrolled") return;
+  if (item.desktop) { if (desktopBusy) return; desktopBusy = true; }
   const g = gen;
   active[item.id] = true; item.state = "running"; item.err = null; tick();
   addLog("Iniciando: " + item.name);
   try {
-    if (item.task === "PLAY_ACTIVITY") await doActivity(m, item, g); else await doVideo(m, item, g);
+    if (item.task === "PLAY_ACTIVITY") await doActivity(m, item, g);
+    else if (item.task === "PLAY_ON_DESKTOP") await doPlayDesktop(m, item, g);
+    else if (item.task === "STREAM_ON_DESKTOP") await doStreamDesktop(m, item, g);
+    else await doVideo(m, item, g);
     if (stopped(g)) { item.state = "stopped"; addLog("Detenida: " + item.name); }
     else { item.state = "done"; item.done = item.needed; addLog("Completada: " + item.name); toast("Mision completada: " + item.name); }
   } catch (e) {
     if (stopped(g)) { item.state = "stopped"; }
     else { item.state = "error"; item.err = e && e.message ? e.message : String(e); addLog("Error en " + item.name + ": " + item.err); }
-  } finally { delete active[item.id]; tick(); }
+  } finally { delete active[item.id]; if (item.desktop) desktopBusy = false; tick(); }
 }
 
 async function runAll() {
@@ -175,16 +258,18 @@ async function runAll() {
     const m = refreshList();
     const todo = items.filter(function (x) { return !active[x.id] && (x.state === "pending" || x.state === "error" || x.state === "stopped"); });
     if (!todo.length) return addLog("No hay misiones de video/actividad por completar.");
-    addLog("Ejecutando " + todo.length + " mision(es)" + (storage.parallel ? " en paralelo" : "") + ".");
+    addLog("Ejecutando " + todo.length + " mision(es)" + (storage.parallel ? " (video/actividad en paralelo)" : "") + ".");
+    const g = gen;
+    const normal = todo.filter(function (x) { return !x.desktop; });
+    const pc = todo.filter(function (x) { return x.desktop; });
     if (storage.parallel) {
-      const g = gen;
-      await Promise.all(todo.map(function (it, i) {
+      await Promise.all(normal.map(function (it, i) {
         return wait(i * 1500, g).then(function () { return stopped(g) ? null : runQuest(m, it); });
       }));
     } else {
-      const g = gen;
-      for (const it of todo) { if (stopped(g)) break; await runQuest(m, it); }
+      for (const it of normal) { if (stopped(g)) break; await runQuest(m, it); }
     }
+    for (const it of pc) { if (stopped(g)) break; await runQuest(m, it); }  // PC tasks: one at a time
     if (!Object.keys(active).length) say("Terminado.");
   } catch (e) { addLog("Error: " + (e && e.message ? e.message : e)); }
 }
@@ -214,7 +299,7 @@ function Settings() {
   const logLines = storage.log.slice(-12).reverse().join("\n") || "(vacio)";
   return h(ReactNative.ScrollView, { style: { paddingBottom: 24 } },
     h(FormSection, { title: "Acciones" },
-      h(FormRow, { label: "Completar todas", subLabel: "Video y actividad", onPress: runAll }),
+      h(FormRow, { label: "Completar todas", subLabel: "Video, actividad y PC (experimental)", onPress: runAll }),
       h(FormRow, { label: "Detener", onPress: stopAll }),
       h(FormRow, { label: "Actualizar lista", onPress: function () { try { refreshList(); say("Lista actualizada."); } catch (e) { say("Error: " + e.message); } } }),
       h(FormText, pad, storage.status)),
@@ -222,6 +307,8 @@ function Settings() {
     h(FormSection, { title: "Opciones" },
       h(FormSwitchRow, { label: "Ejecutar al abrir Discord", value: !!storage.autoRun,
         onValueChange: function (v) { storage.autoRun = v; } }),
+      h(FormSwitchRow, { label: "Incluir misiones de PC (experimental)", value: !!storage.pcQuests,
+        onValueChange: function (v) { storage.pcQuests = v; try { refreshList(); } catch (e) {} } }),
       h(FormSwitchRow, { label: "Varias a la vez (paralelo)", value: !!storage.parallel,
         onValueChange: function (v) { storage.parallel = v; } })),
     h(FormSection, { title: "Registro" },
@@ -236,7 +323,7 @@ function onLoad() {
 function onUnload() {
   gen++;
   if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
-  active = {}; items = []; listed = false;
+  active = {}; items = []; listed = false; desktopBusy = false;
 }
 var g={onLoad:typeof onLoad==="function"?onLoad:undefined,onUnload:typeof onUnload==="function"?onUnload:undefined,settings:typeof Settings==="function"?Settings:undefined};
 return u.default=g,Object.defineProperty(u,"__esModule",{value:!0}),u
